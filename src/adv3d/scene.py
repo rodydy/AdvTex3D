@@ -103,3 +103,54 @@ class SceneProvider(ABC):
         generator: torch.Generator | None = None,
     ) -> Sequence[SceneSample]:
         """Sample exactly batch_size scenes using reproducible random state."""
+
+
+class ExplicitSceneProvider(SceneProvider):
+    """Sample from user-provided scenes with optional replacement."""
+
+    def __init__(self, scenes: Sequence[SceneSample], *, with_replacement: bool = True) -> None:
+        if not scenes:
+            raise ValueError("ExplicitSceneProvider requires at least one scene.")
+        self.scenes = tuple(scenes)
+        self.with_replacement = with_replacement
+
+    def sample(
+        self,
+        batch_size: int,
+        *,
+        step: int,
+        generator: torch.Generator | None = None,
+    ) -> Sequence[SceneSample]:
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer.")
+        if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+            raise ValueError("step must be a non-negative integer.")
+        device = generator.device if generator is not None else torch.device("cpu")
+        if self.with_replacement:
+            indices = torch.randint(
+                0,
+                len(self.scenes),
+                (batch_size,),
+                generator=generator,
+                device=device,
+            )
+        else:
+            if batch_size > len(self.scenes):
+                raise ValueError("batch_size cannot exceed the scene count without replacement.")
+            indices = torch.randperm(len(self.scenes), generator=generator, device=device)[:batch_size]
+
+        sampled = []
+        for index_tensor in indices.cpu():
+            index = int(index_tensor)
+            scene = self.scenes[index]
+            sampled.append(
+                SceneSample(
+                    camera=scene.camera,
+                    light=scene.light,
+                    background=scene.background,
+                    object_mask=scene.object_mask,
+                    target=scene.target,
+                    metadata={**scene.metadata, "scene_index": index, "step": step},
+                )
+            )
+        return tuple(sampled)

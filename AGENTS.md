@@ -2,34 +2,46 @@
 
 ## Project overview
 
-AdvTex3D is an early-stage Python framework for differentiable UV texture adversarial optimization. The current implementation establishes stable data contracts and abstract component interfaces; it does not yet provide an OBJ loader, concrete renderer, compositor, detector implementation, default attack step, or FCA preset.
+AdvTex3D is an early-stage Python framework for differentiable UV texture adversarial optimization. The current implementation establishes stable data contracts, masked UV parameterization, OBJ loading, differentiable multi-view rendering, alpha/background compositing, explicit scene provision, and reproducible scene-level sampling. It does not yet provide a detector implementation, image-level EOT, default attack step, checkpoint store, or FCA preset.
 
 The package uses a `src/` layout and is imported as `adv3d`.
 
 ## Technology stack and configuration
 
 - Python 3.10 or newer.
-- PyTorch 2.0 or newer is the only runtime dependency currently declared in `pyproject.toml`.
-- PyTorch3D is part of the intended rendering stack. `Meshes` is currently imported only for type checking, so no concrete PyTorch3D renderer is implemented yet.
+- PyTorch 2.0 or newer and PyTorch3D 0.7 or newer are declared in `pyproject.toml`.
 - `pyproject.toml` uses the setuptools build backend.
+- Tests use Python's standard-library `unittest`; no third-party test runner is required.
 
-The core contracts have been checked with Python 3.11.16, PyTorch 2.4.0+cu121, and PyTorch3D 0.7.8 from the adjacent cycle-fca-attack virtual environment. This does not establish that every supported Python or dependency version has been tested.
+The implementation has been checked with Python 3.11.16, PyTorch 2.4.0+cu121, and PyTorch3D 0.7.8 from the adjacent cycle-fca-attack virtual environment. This does not establish that every supported Python or dependency version has been tested.
 
 ## Architecture and code organization
 
 `src/adv3d/` contains:
 
-- `assets.py`: mesh metadata, bounds, reversible normalization, UV metadata, and the asset-loader interface.
+- `assets.py`: mesh metadata, bounds, reversible normalization, UV metadata, the asset-loader interface, and `ObjAssetLoader`.
 - `textures.py`: texture parameterization and texture-transform interfaces, plus masked direct/sigmoid/tanh UV parameterization.
-- `scene.py`: camera, light, detection target, scene, render, composite, and step-context contracts; `SceneProvider` is also defined here.
-- `rendering.py`: render configuration and the backend-neutral renderer interface.
-- `compositing.py`: foreground/background compositing and annotation synchronization boundary.
-- `eot.py`: generic ordered transforms, scene transforms, image transforms, and `Compose`.
+- `scene.py`: scene data contracts, `SceneProvider`, and `ExplicitSceneProvider`.
+- `rendering.py`: render configuration, the renderer interface, and `PyTorch3DRenderer`.
+- `compositing.py`: the compositor interface and `AlphaCompositor`.
+- `eot.py`: ordered transforms, `RandomCameraTransform`, `RandomLightTransform`, and `Compose`.
 - `objectives.py`: detector adapter, detector objective, loss output, and weighted loss terms.
 - `pipeline.py`: optimizer factories, lifecycle hooks, step results, and the overridable attack-pipeline contract.
 - `checkpoint.py`: complete checkpoint-state contract and persistence interface.
 
-Detection boxes currently use normalized cxcywh coordinates to match the legacy detector adapter. UV textures use HWC layout and values in `[0, 1]`; rendered RGBA uses NHWC and composited detector images use NCHW.
+`ObjAssetLoader` loads one UV-mapped OBJ, rejects missing/non-finite geometry and UV data, validates source-unit size constraints, applies explicit rotation and canonical/preserve normalization, and retains the reversible transform. It does not generate UV coordinates or guess model units and orientation.
+
+`PyTorch3DRenderer` replaces only the UV texture map on an extended mesh, renders FoV perspective views with ambient or point lights through a Phong shader, returns NHWC RGBA, and optionally returns batched fragments. Batched views require one light type; sequential views can mix light types. The renderer does not composite backgrounds or apply EOT.
+
+`AlphaCompositor` uses an external scene mask when provided and rendered alpha otherwise. It composites over CHW backgrounds, resizing backgrounds when necessary, clamps detector images to `[0, 1]`, preserves provider targets, and derives normalized cxcywh boxes from final masks when targets are absent. External masks must already match the rendered spatial dimensions. Mask and annotation sources are recorded in batch metadata.
+
+`ExplicitSceneProvider` samples user-provided scenes with or without replacement. `RandomCameraTransform` and `RandomLightTransform` sample uniform camera and light ranges through a caller-provided `torch.Generator`, return new scene objects, and append sampled parameters to the scene's ordered EOT metadata. `Compose` shares the generator across transforms in user-specified order.
+
+Detection boxes use normalized cxcywh coordinates. UV textures use HWC layout and values in `[0, 1]`; rendered RGBA uses NHWC and composited detector images use NCHW.
+
+## Assets
+
+Runtime and test assets belong under `asserts/`. The current Jeep fixture is in `asserts/car_jeep/` and contains its OBJ, MTL, 640×515 UV texture, and mask. Tests use this real asset and temporary simple OBJ assets generated at runtime. Do not move assets back into source directories.
 
 ## Build, run, and test commands
 
@@ -39,16 +51,21 @@ Build source and wheel distributions:
 uv build
 ```
 
-This command has been run successfully. Setuptools currently warns that no README exists; the build still succeeds.
+Run all unit tests with an environment that provides the declared dependencies:
 
-There is no automated test suite, lint configuration, application entry point, or CI workflow. Do not claim that rendering, detector gradients, checkpoint resume, or FCA equivalence has been verified until those implementations and their runtime checks exist.
+```bash
+PYTHONPATH=src python -m unittest discover -s tests -v
+```
 
-For local contract checks without installing the package, use `PYTHONPATH=src` with a Python environment that provides PyTorch. Set `PYTHONDONTWRITEBYTECODE=1` when bytecode artifacts are unwanted.
+Both commands have been run successfully. The current suite contains 31 tests covering assets, rendering, compositing, gradients, scene sampling, seed reproducibility, and ordered EOT composition. Setuptools warns that no README exists; the build still succeeds. There is no application entry point, lint configuration, or CI workflow.
+
+Do not claim that detector gradients, image-level EOT annotation synchronization, checkpoint resume, or FCA equivalence has been verified until those implementations and their runtime checks exist. Set `PYTHONDONTWRITEBYTECODE=1` when bytecode artifacts are unwanted.
 
 ## Development conventions
 
 - Keep public docstrings and project documentation in English.
 - Preserve the explicit tensor layouts and coordinate formats documented above.
+- Add unit tests alongside each implemented component and run the complete suite after changes.
 - Keep rendering, compositing, EOT, detector losses, and optimization separate. Do not move EOT or background loading into the renderer.
 - Concrete detectors must expose differentiable losses. Post-processed detection boxes alone are not a valid training interface.
 - Geometric image transforms must synchronize images, masks, and detection targets.
@@ -65,4 +82,4 @@ No application-specific security or authentication layer exists. Keep credential
 
 ## Keeping this guide current
 
-Update this file when concrete components, dependencies, commands, tests, or architecture boundaries change. Distinguish interface-level verification from end-to-end rendering and attack verification.
+Update this file when concrete components, dependencies, commands, tests, assets, or architecture boundaries change. Distinguish component-level verification from end-to-end attack verification.
