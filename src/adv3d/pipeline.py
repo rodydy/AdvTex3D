@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 import torch
 from torch import nn
 
 from adv3d.assets import MeshAsset
+from adv3d.checkpoint import (
+    CheckpointState,
+    CheckpointStore,
+    asset_checkpoint_metadata,
+    normalization_checkpoint_metadata,
+)
 from adv3d.compositing import Compositor
 from adv3d.eot import Transform
 from adv3d.objectives import DetectorLossAdapter, LossTerm, aggregate_losses
@@ -93,6 +100,7 @@ class AttackPipeline:
         self.projections = tuple(projections)
         self.hooks = tuple(hooks or ())
         self.global_step = 0
+        self.epoch = 0
         self.generator = torch.Generator(device="cpu").manual_seed(seed)
 
         parameters = list(self.texture.parameters())
@@ -188,6 +196,138 @@ class AttackPipeline:
                 if transformed is not None:
                     parameter.grad = transformed
 
+    def checkpoint_state(
+        self,
+        *,
+        config: dict[str, Any] | None = None,
+        eot: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> CheckpointState:
+        config_snapshot = {
+            "batch_size": self.batch_size,
+            "eot_samples": self.eot_samples,
+            "components": {
+                name: self._component_type(component)
+                for name, component in (
+                    ("texture", self.texture),
+                    ("renderer", self.renderer),
+                    ("scenes", self.scenes),
+                    ("compositor", self.compositor),
+                    ("detector", self.detector),
+                    ("optimizer", self.optimizer),
+                    ("scheduler", self.scheduler),
+                )
+                if component is not None
+            },
+        }
+        if config is not None:
+            config_snapshot["user"] = config
+        eot_snapshot = {
+            stage: self._component_type(transform)
+            for stage, transform in (
+                ("texture", self.texture_eot),
+                ("scene", self.scene_eot),
+                ("image", self.image_eot),
+            )
+            if transform is not None
+        }
+        if eot is not None:
+            eot_snapshot["user"] = eot
+        rng_state = {
+            "pipeline_generator": self.generator.get_state(),
+            "torch_cpu": torch.get_rng_state(),
+        }
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            rng_state["torch_cuda"] = torch.cuda.get_rng_state_all()
+        return CheckpointState(
+            step=self.global_step,
+            epoch=self.epoch,
+            texture=self.texture.state_dict(),
+            asset=asset_checkpoint_metadata(self.asset),
+            normalization=normalization_checkpoint_metadata(self.asset),
+            optimizer=self.optimizer.state_dict(),
+            scheduler=self.scheduler.state_dict() if self.scheduler is not None else None,
+            rng_state=rng_state,
+            config=config_snapshot,
+            eot=eot_snapshot,
+            metadata=dict(metadata or {}),
+        )
+
+    def load_checkpoint_state(self, state: CheckpointState, *, restore_global_rng: bool = True) -> None:
+        current_asset = asset_checkpoint_metadata(self.asset)
+        if state.asset.get("fingerprint") != current_asset.get("fingerprint"):
+            raise ValueError("Checkpoint asset fingerprint does not match the pipeline asset.")
+
+        current_texture = self.texture.state_dict()
+        if state.texture.keys() != current_texture.keys():
+            raise ValueError("Checkpoint texture keys do not match the pipeline texture.")
+        for name, current in current_texture.items():
+            saved = state.texture[name]
+            if saved.shape != current.shape:
+                raise ValueError(
+                    f"Checkpoint texture shape for '{name}' is {tuple(saved.shape)}, "
+                    f"expected {tuple(current.shape)}."
+                )
+        if state.optimizer is None:
+            raise ValueError("Checkpoint does not contain optimizer state.")
+        if (state.scheduler is None) != (self.scheduler is None):
+            raise ValueError("Checkpoint scheduler presence does not match the pipeline.")
+
+        self.texture.load_state_dict(state.texture)
+        self.optimizer.load_state_dict(state.optimizer)
+        if self.scheduler is not None and state.scheduler is not None:
+            self.scheduler.load_state_dict(state.scheduler)
+        self.global_step = state.step
+        self.epoch = state.epoch
+        if "pipeline_generator" in state.rng_state:
+            self.generator.set_state(state.rng_state["pipeline_generator"])
+        if restore_global_rng and "torch_cpu" in state.rng_state:
+            torch.set_rng_state(state.rng_state["torch_cpu"])
+        if (
+            restore_global_rng
+            and "torch_cuda" in state.rng_state
+            and torch.cuda.is_available()
+            and torch.cuda.is_initialized()
+        ):
+            torch.cuda.set_rng_state_all(state.rng_state["torch_cuda"])
+
+    def save_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        store: CheckpointStore | None = None,
+        config: dict[str, Any] | None = None,
+        eot: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> CheckpointState:
+        if store is None:
+            from adv3d.checkpoint import TorchCheckpointStore
+
+            store = TorchCheckpointStore()
+        state = self.checkpoint_state(config=config, eot=eot, metadata=metadata)
+        store.save(path, state, uv_texture=self.texture().detach())
+        return state
+
+    def load_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        store: CheckpointStore | None = None,
+        restore_global_rng: bool = True,
+    ) -> CheckpointState:
+        if store is None:
+            from adv3d.checkpoint import TorchCheckpointStore
+
+            store = TorchCheckpointStore()
+        state = store.load(path)
+        self.load_checkpoint_state(state, restore_global_rng=restore_global_rng)
+        return state
+
+    @staticmethod
+    def _component_type(component: Any) -> str:
+        component_type = type(component)
+        return f"{component_type.__module__}.{component_type.__qualname__}"
+
     def fit(self, epochs: int, *, steps_per_epoch: int = 1) -> list[StepResult]:
         if isinstance(epochs, bool) or not isinstance(epochs, int) or epochs < 0:
             raise ValueError("epochs must be a non-negative integer.")
@@ -195,11 +335,13 @@ class AttackPipeline:
             raise ValueError("steps_per_epoch must be a positive integer.")
 
         results: list[StepResult] = []
-        for epoch in range(epochs):
+        first_epoch = getattr(self, "epoch", 0)
+        for epoch in range(first_epoch, first_epoch + epochs):
             for _ in range(steps_per_epoch):
                 result = self.training_step(step=self.global_step, epoch=epoch)
                 results.append(result)
                 for hook in self.hooks:
                     hook.after_step(self, result)
                 self.global_step += 1
+        self.epoch = first_epoch + epochs
         return results

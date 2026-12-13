@@ -2,7 +2,7 @@
 
 ## Project overview
 
-AdvTex3D is an early-stage Python framework for differentiable UV texture adversarial optimization. The current implementation establishes stable data contracts, masked UV parameterization, OBJ loading, differentiable multi-view rendering, compositing, explicit and legacy scene providers, reproducible scene/image EOT with annotation synchronization, named loss aggregation, and a composable default attack pipeline. It does not yet provide a concrete detector implementation, checkpoint store, or FCA preset.
+AdvTex3D is an early-stage Python framework for differentiable UV texture adversarial optimization. The current implementation establishes stable data contracts, masked UV parameterization, OBJ loading, differentiable multi-view rendering, compositing, explicit and legacy scene providers, reproducible scene/image EOT with annotation synchronization, named loss aggregation, a composable default attack pipeline, and resumable tensor checkpoints. It does not yet provide a concrete detector implementation or FCA preset.
 
 The package uses a `src/` layout and is imported as `adv3d`.
 
@@ -28,7 +28,7 @@ The implementation has been checked with Python 3.11.16, PyTorch 2.4.0+cu121, an
 - `legacy.py`: lazy `LegacySceneProvider` for background/masks/labels directories and filename-encoded poses.
 - `objectives.py`: detector adapter, detector objective, loss output, weighted loss terms, and named loss aggregation.
 - `pipeline.py`: optimizer factories, lifecycle hooks, step results, and the composable default attack pipeline with an overridable training step.
-- `checkpoint.py`: complete checkpoint-state contract and persistence interface.
+- `checkpoint.py`: complete checkpoint state, atomic `TorchCheckpointStore` persistence, asset fingerprints, normalization metadata, and UV previews.
 
 `ObjAssetLoader` loads one UV-mapped OBJ, rejects missing/non-finite geometry and UV data, validates source-unit size constraints, applies explicit rotation and canonical/preserve normalization, and retains the reversible transform. It does not generate UV coordinates or guess model units and orientation.
 
@@ -43,6 +43,8 @@ Image EOT includes `BrightnessTransform`, `GaussianNoiseTransform`, `GaussianBlu
 `LegacySceneProvider` parses `<distance>_<elevation>_<azimuth>_<scene>` filenames, lazily loads RGB backgrounds, single-channel masks, and normalized YOLO cxcywh labels, and supports reproducible sampling with or without replacement. Background and mask dimensions must match. Legacy distances remain in source-scene units, so legacy rendering normally uses `normalization_mode="preserve"`; compatibility does not imply numerical FCA equivalence.
 
 `aggregate_losses` evaluates uniquely named weighted minimization terms and exposes their weighted totals and named components. `AttackPipeline` averages losses across EOT samples before one backward pass, then applies gradient transforms, optimizer updates, texture projections, additional projections, and scheduler updates in order. Detector parameters are excluded from the optimizer unless they are explicitly supplied through `trainable_modules`. The default `training_step` remains overridable.
+
+`TorchCheckpointStore` atomically saves the complete state with `torch.save` and loads tensor-only state using `weights_only=True`. Pipeline checkpoints include the full texture state, optimizer, scheduler, global step, next epoch, pipeline/global RNG states, component type snapshots, asset SHA-256 fingerprint, and normalization transform. Resume validates the asset fingerprint and all texture keys and shapes before changing texture parameters. `save_checkpoint` also writes 8-bit PNG and JPG UV previews; neither preview is a lossless resume source. Each `fit` call advances the stored epoch so subsequent calls and resumed runs continue epoch numbering.
 
 Detection boxes use normalized cxcywh coordinates. UV textures use HWC layout and values in `[0, 1]`; rendered RGBA uses NHWC and composited detector images use NCHW.
 
@@ -64,9 +66,9 @@ Run all unit tests with an environment that provides the declared dependencies:
 PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
-Both commands have been run successfully. The current suite contains 55 tests covering assets, rendering, compositing, scene/image EOT, annotation synchronization, gradients, legacy parsing, a real 640×640 legacy integration, loss aggregation, and the default training pipeline. Pipeline tests verify differentiable dummy-detector gradients, EOT aggregation, optimizer and scheduler behavior, and custom training steps. Setuptools warns that no README exists; the build still succeeds. There is no application entry point, lint configuration, or CI workflow.
+Both commands have been run successfully. The current suite contains 58 tests covering assets, rendering, compositing, scene/image EOT, annotation synchronization, gradients, legacy parsing, a real 640×640 legacy integration, loss aggregation, the default training pipeline, and checkpoints. Tests verify dummy-detector gradients, EOT aggregation, optimizer and scheduler behavior, custom training steps, PNG/JPG previews, and exact continuous-versus-resumed training state. Setuptools warns that no README exists; the build still succeeds. There is no application entry point, lint configuration, or CI workflow.
 
-Only the dummy-detector gradient path has been verified; do not claim that a concrete YOLO integration, checkpoint resume, or FCA numerical equivalence has been verified until those implementations and their runtime checks exist. Set `PYTHONDONTWRITEBYTECODE=1` when bytecode artifacts are unwanted.
+Only the dummy-detector gradient path has been verified; do not claim that a concrete YOLO integration or FCA numerical equivalence has been verified until those implementations and their runtime checks exist. Set `PYTHONDONTWRITEBYTECODE=1` when bytecode artifacts are unwanted.
 
 ## Development conventions
 

@@ -7,7 +7,7 @@ from adv3d.assets import (
     ObjAssetLoader,
     UVMetadata,
 )
-from adv3d.checkpoint import CheckpointState, CheckpointStore
+from adv3d.checkpoint import CheckpointState, CheckpointStore, TorchCheckpointStore
 from adv3d.compositing import AlphaCompositor, Compositor
 from adv3d.eot import (
     BrightnessTransform,
@@ -82,6 +82,7 @@ __all__ = [
     "StepResult",
     "TextureParameterization",
     "TextureTransform",
+    "TorchCheckpointStore",
     "Transform",
     "UVMetadata",
     "UVTextureParameterization",
