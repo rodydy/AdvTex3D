@@ -25,6 +25,13 @@ from adv3d.eot import (
 from adv3d.legacy import LegacySceneProvider
 from adv3d.objectives import DetectorLossAdapter, DetectorObjective, LossOutput, LossTerm, aggregate_losses
 from adv3d.pipeline import AttackPipeline, PipelineHook, StepResult
+from adv3d.presets.fca import FCAConfig, FCASmoothObjective, build_fca_pipeline, fca_smooth_loss
+from adv3d.regularizers import (
+    block_camouflage_loss,
+    non_printable_loss,
+    patch_average_gradient,
+    total_variation,
+)
 from adv3d.rendering import PyTorch3DRenderer, RenderConfig, Renderer
 from adv3d.scene import (
     CameraSpec,
@@ -54,6 +61,8 @@ __all__ = [
     "DetectorLossAdapter",
     "DetectorObjective",
     "ExplicitSceneProvider",
+    "FCAConfig",
+    "FCASmoothObjective",
     "GaussianBlurTransform",
     "GaussianNoiseTransform",
     "ImageTransform",
@@ -87,4 +96,10 @@ __all__ = [
     "UVMetadata",
     "UVTextureParameterization",
     "aggregate_losses",
+    "block_camouflage_loss",
+    "build_fca_pipeline",
+    "fca_smooth_loss",
+    "non_printable_loss",
+    "patch_average_gradient",
+    "total_variation",
 ]
