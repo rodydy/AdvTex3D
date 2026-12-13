@@ -6,8 +6,9 @@ from dataclasses import replace
 from typing import Any, Generic, Sequence, TypeVar
 
 import torch
+from torch.nn import functional as F
 
-from adv3d.scene import CompositedBatch, SceneSample
+from adv3d.scene import CompositedBatch, DetectionTarget, SceneSample
 
 ValueT = TypeVar("ValueT")
 FloatRange = tuple[float, float]
@@ -177,3 +178,248 @@ def _eot_metadata(scene: SceneSample, transform: Transform, parameters: dict[str
     history = tuple(scene.metadata.get("eot", ()))
     entry = {"transform": type(transform).__name__, "parameters": parameters}
     return {**scene.metadata, "eot": (*history, entry)}
+
+
+class BrightnessTransform(ImageTransform):
+    """Scale each image independently and leave masks and targets unchanged."""
+
+    def __init__(self, factor: FloatRange) -> None:
+        _validate_range("brightness factor", factor, nonnegative=True)
+        self.factor = factor
+
+    def apply(
+        self,
+        value: CompositedBatch,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> CompositedBatch:
+        _validate_composited_batch(value)
+        factors = [_sample_uniform(self.factor, generator) for _ in range(value.images.shape[0])]
+        scale = torch.tensor(factors, dtype=value.images.dtype, device=value.images.device)[:, None, None, None]
+        return replace(
+            value,
+            images=(value.images * scale).clamp(0, 1),
+            metadata=_image_eot_metadata(value, self, {"factors": factors}),
+        )
+
+
+class GaussianNoiseTransform(ImageTransform):
+    """Add independent Gaussian noise without changing object annotations."""
+
+    def __init__(self, std: FloatRange, *, mean: float = 0.0) -> None:
+        _validate_range("noise std", std, nonnegative=True)
+        if not math.isfinite(mean):
+            raise ValueError("Noise mean must be finite.")
+        self.std = std
+        self.mean = mean
+
+    def apply(
+        self,
+        value: CompositedBatch,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> CompositedBatch:
+        _validate_composited_batch(value)
+        stds = [_sample_uniform(self.std, generator) for _ in range(value.images.shape[0])]
+        generator_device = generator.device if generator is not None else value.images.device
+        noise = torch.randn(value.images.shape, generator=generator, device=generator_device)
+        noise = noise.to(device=value.images.device, dtype=value.images.dtype)
+        scale = torch.tensor(stds, dtype=value.images.dtype, device=value.images.device)[:, None, None, None]
+        return replace(
+            value,
+            images=(value.images + self.mean + noise * scale).clamp(0, 1),
+            metadata=_image_eot_metadata(value, self, {"stds": stds, "mean": self.mean}),
+        )
+
+
+class GaussianBlurTransform(ImageTransform):
+    """Blur each image with a sampled Gaussian sigma; masks and boxes are unchanged."""
+
+    def __init__(self, kernel_size: int, sigma: FloatRange) -> None:
+        if isinstance(kernel_size, bool) or not isinstance(kernel_size, int) or kernel_size <= 0 or kernel_size % 2 == 0:
+            raise ValueError("Gaussian blur kernel_size must be a positive odd integer.")
+        _validate_range("blur sigma", sigma, nonnegative=True)
+        if sigma[0] <= 0:
+            raise ValueError("Gaussian blur sigma must be positive.")
+        self.kernel_size = kernel_size
+        self.sigma = sigma
+
+    def apply(
+        self,
+        value: CompositedBatch,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> CompositedBatch:
+        _validate_composited_batch(value)
+        sigmas = [_sample_uniform(self.sigma, generator) for _ in range(value.images.shape[0])]
+        blurred = [self._blur(image, sigma) for image, sigma in zip(value.images, sigmas)]
+        return replace(
+            value,
+            images=torch.stack(blurred).clamp(0, 1),
+            metadata=_image_eot_metadata(
+                value,
+                self,
+                {"sigmas": sigmas, "kernel_size": self.kernel_size},
+            ),
+        )
+
+    def _blur(self, image: torch.Tensor, sigma: float) -> torch.Tensor:
+        radius = self.kernel_size // 2
+        coordinates = torch.arange(self.kernel_size, dtype=image.dtype, device=image.device) - radius
+        kernel_1d = torch.exp(-(coordinates.square()) / (2 * sigma * sigma))
+        kernel_1d = kernel_1d / kernel_1d.sum()
+        kernel_2d = kernel_1d[:, None] @ kernel_1d[None, :]
+        weight = kernel_2d.expand(image.shape[0], 1, self.kernel_size, self.kernel_size)
+        return F.conv2d(image.unsqueeze(0), weight, padding=radius, groups=image.shape[0])[0]
+
+
+class RandomHorizontalFlipTransform(ImageTransform):
+    """Flip images, masks, and normalized cxcywh boxes together."""
+
+    def __init__(self, probability: float = 0.5) -> None:
+        if not math.isfinite(probability) or not 0 <= probability <= 1:
+            raise ValueError("Flip probability must be in [0, 1].")
+        self.probability = probability
+
+    def apply(
+        self,
+        value: CompositedBatch,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> CompositedBatch:
+        _validate_composited_batch(value)
+        applied = _sample_uniform((0.0, 1.0), generator) < self.probability
+        if not applied:
+            return replace(value, metadata=_image_eot_metadata(value, self, {"applied": False}))
+        targets = []
+        for target in value.targets:
+            boxes = target.boxes.clone()
+            boxes[:, 0] = 1 - boxes[:, 0]
+            targets.append(
+                DetectionTarget(
+                    boxes=boxes,
+                    labels=target.labels,
+                    source=target.source,
+                    metadata={**target.metadata, "horizontal_flip": True},
+                )
+            )
+        return replace(
+            value,
+            images=torch.flip(value.images, dims=[-1]),
+            object_mask=torch.flip(value.object_mask, dims=[-1]),
+            targets=tuple(targets),
+            metadata=_image_eot_metadata(value, self, {"applied": True}),
+        )
+
+
+class RandomRotationTransform(ImageTransform):
+    """Rotate images and masks, rotate box corners, and clip boxes to the image."""
+
+    def __init__(self, degrees: FloatRange) -> None:
+        _validate_range("rotation degrees", degrees)
+        self.degrees = degrees
+
+    def apply(
+        self,
+        value: CompositedBatch,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> CompositedBatch:
+        _validate_composited_batch(value)
+        angle = _sample_uniform(self.degrees, generator)
+        radians = math.radians(angle)
+        cosine, sine = math.cos(radians), math.sin(radians)
+        theta = value.images.new_tensor(
+            [[[cosine, sine, 0.0], [-sine, cosine, 0.0]]]
+        ).expand(value.images.shape[0], -1, -1)
+        grid = F.affine_grid(theta, list(value.images.shape), align_corners=False)
+        images = F.grid_sample(value.images, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+        mask_grid = F.affine_grid(theta, list(value.object_mask.shape), align_corners=False)
+        object_mask = F.grid_sample(
+            value.object_mask,
+            mask_grid,
+            mode="nearest",
+            padding_mode="zeros",
+            align_corners=False,
+        )
+        targets = tuple(self._rotate_target(target, cosine, sine, angle) for target in value.targets)
+        return replace(
+            value,
+            images=images.clamp(0, 1),
+            object_mask=object_mask,
+            targets=targets,
+            metadata=_image_eot_metadata(value, self, {"degrees": angle}),
+        )
+
+    @staticmethod
+    def _rotate_target(
+        target: DetectionTarget,
+        cosine: float,
+        sine: float,
+        angle: float,
+    ) -> DetectionTarget:
+        boxes = target.boxes
+        if boxes.numel() == 0:
+            return DetectionTarget(
+                boxes=boxes.clone(),
+                labels=target.labels,
+                source=target.source,
+                metadata={**target.metadata, "rotation_degrees": angle, "dropped_boxes": 0},
+            )
+        center_x, center_y, widths, heights = (boxes[:, index : index + 1] for index in range(4))
+        x_coordinates = torch.cat(
+            (center_x - widths / 2, center_x + widths / 2, center_x + widths / 2, center_x - widths / 2),
+            dim=1,
+        ) * 2 - 1
+        y_coordinates = torch.cat(
+            (center_y - heights / 2, center_y - heights / 2, center_y + heights / 2, center_y + heights / 2),
+            dim=1,
+        ) * 2 - 1
+        rotated_x = cosine * x_coordinates - sine * y_coordinates
+        rotated_y = sine * x_coordinates + cosine * y_coordinates
+        left = ((rotated_x.min(dim=1).values + 1) / 2).clamp(0, 1)
+        right = ((rotated_x.max(dim=1).values + 1) / 2).clamp(0, 1)
+        top = ((rotated_y.min(dim=1).values + 1) / 2).clamp(0, 1)
+        bottom = ((rotated_y.max(dim=1).values + 1) / 2).clamp(0, 1)
+        visible = (right - left > 1e-6) & (bottom - top > 1e-6)
+        left, right, top, bottom = (
+            coordinate[visible] for coordinate in (left, right, top, bottom)
+        )
+        rotated_boxes = torch.stack(
+            (
+                (left + right) / 2,
+                (top + bottom) / 2,
+                right - left,
+                bottom - top,
+            ),
+            dim=1,
+        )
+        return DetectionTarget(
+            boxes=rotated_boxes,
+            labels=target.labels[visible],
+            source=target.source,
+            metadata={
+                **target.metadata,
+                "rotation_degrees": angle,
+                "dropped_boxes": int((~visible).sum()),
+            },
+        )
+
+
+def _validate_composited_batch(value: CompositedBatch) -> None:
+    if value.images.ndim != 4 or value.images.shape[1] != 3 or not value.images.is_floating_point():
+        raise ValueError("ImageTransform expects floating-point NCHW images with three channels.")
+    if value.object_mask.shape != (value.images.shape[0], 1, *value.images.shape[2:]):
+        raise ValueError("ImageTransform object_mask must have N1HW shape matching the images.")
+    if len(value.targets) != value.images.shape[0]:
+        raise ValueError("ImageTransform targets must match the image batch size.")
+
+
+def _image_eot_metadata(
+    batch: CompositedBatch,
+    transform: Transform,
+    parameters: dict[str, Any],
+) -> dict[str, Any]:
+    history = tuple(batch.metadata.get("eot", ()))
+    entry = {"transform": type(transform).__name__, "parameters": parameters}
+    return {**batch.metadata, "eot": (*history, entry)}

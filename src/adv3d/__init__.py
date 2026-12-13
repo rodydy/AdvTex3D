@@ -10,14 +10,20 @@ from adv3d.assets import (
 from adv3d.checkpoint import CheckpointState, CheckpointStore
 from adv3d.compositing import AlphaCompositor, Compositor
 from adv3d.eot import (
+    BrightnessTransform,
     Compose,
+    GaussianBlurTransform,
+    GaussianNoiseTransform,
     ImageTransform,
     RandomCameraTransform,
+    RandomHorizontalFlipTransform,
     RandomLightTransform,
+    RandomRotationTransform,
     SceneTransform,
     Transform,
 )
-from adv3d.objectives import DetectorLossAdapter, DetectorObjective, LossOutput, LossTerm
+from adv3d.legacy import LegacySceneProvider
+from adv3d.objectives import DetectorLossAdapter, DetectorObjective, LossOutput, LossTerm, aggregate_losses
 from adv3d.pipeline import AttackPipeline, PipelineHook, StepResult
 from adv3d.rendering import PyTorch3DRenderer, RenderConfig, Renderer
 from adv3d.scene import (
@@ -37,6 +43,7 @@ __all__ = [
     "AlphaCompositor",
     "AttackPipeline",
     "BoundingBox",
+    "BrightnessTransform",
     "CameraSpec",
     "CheckpointState",
     "CheckpointStore",
@@ -47,7 +54,10 @@ __all__ = [
     "DetectorLossAdapter",
     "DetectorObjective",
     "ExplicitSceneProvider",
+    "GaussianBlurTransform",
+    "GaussianNoiseTransform",
     "ImageTransform",
+    "LegacySceneProvider",
     "LightSpec",
     "LossOutput",
     "LossTerm",
@@ -59,7 +69,9 @@ __all__ = [
     "PipelineHook",
     "PyTorch3DRenderer",
     "RandomCameraTransform",
+    "RandomHorizontalFlipTransform",
     "RandomLightTransform",
+    "RandomRotationTransform",
     "RenderConfig",
     "RenderOutput",
     "Renderer",
@@ -73,4 +85,5 @@ __all__ = [
     "Transform",
     "UVMetadata",
     "UVTextureParameterization",
+    "aggregate_losses",
 ]

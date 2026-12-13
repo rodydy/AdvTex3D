@@ -69,3 +69,27 @@ class LossTerm:
         if isinstance(output, torch.Tensor):
             output = LossOutput(total=output)
         return LossOutput(total=output.total * self.weight, components=output.components)
+
+
+def aggregate_losses(terms: Sequence[LossTerm], context: StepContext) -> LossOutput:
+    """Evaluate ordered minimization terms and collect named weighted totals."""
+    if not terms:
+        raise ValueError("At least one LossTerm is required.")
+    names = [term.name for term in terms]
+    if len(set(names)) != len(names):
+        raise ValueError("LossTerm names must be unique.")
+
+    total: torch.Tensor | None = None
+    components: dict[str, torch.Tensor] = {}
+    for term in terms:
+        output = term.compute(context)
+        if output.total.numel() != 1:
+            raise ValueError(f"LossTerm '{term.name}' must return a scalar total.")
+        total = output.total if total is None else total + output.total
+        components[term.name] = output.total
+        for name, value in output.components.items():
+            components[f"{term.name}/{name}"] = value
+        context.losses[term.name] = output.total
+    if total is None:
+        raise ValueError("At least one LossTerm is required.")
+    return LossOutput(total=total, components=components)

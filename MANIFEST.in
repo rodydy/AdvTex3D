@@ -2,3 +2,4 @@ include asserts/car_jeep/Jeep_Renegade_2016.obj
 include asserts/car_jeep/Jeep_Renegade_2016.mtl
 include asserts/car_jeep/imageData.png
 include asserts/car_jeep/mask.jpg
+recursive-include asserts/datasets/my_dataset/org/test *.jpg *.txt
